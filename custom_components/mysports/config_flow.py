@@ -13,7 +13,7 @@ from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
 from requests.exceptions import RequestException
 
-from .mysports_api import MySportsAPI
+from .mysports_api import MySportsAPI, MySportsAuthError, MySportsConnectionError
 from .const import (
     DOMAIN,
     DEFAULT_SCAN_INTERVAL,
@@ -63,8 +63,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         data=data,
                         options={CONF_SCAN_INTERVAL: DEFAULT_SCAN_INTERVAL},
                     )
-            except ValueError:
+            except MySportsAuthError:
                 errors["base"] = "invalid_auth"
+            except MySportsConnectionError:
+                errors["base"] = "cannot_connect"
             except RequestException:
                 errors["base"] = "cannot_connect"
             except (RuntimeError, HomeAssistantError):
@@ -106,8 +108,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     self.hass.config_entries.async_update_entry(entry, data=new_data)
                     await self.hass.config_entries.async_reload(entry.entry_id)
                     return self.async_abort(reason="reauth_successful")
-            except ValueError:
+            except MySportsAuthError:
                 errors["base"] = "invalid_auth"
+            except MySportsConnectionError:
+                errors["base"] = "cannot_connect"
             except RequestException:
                 errors["base"] = "cannot_connect"
             except (RuntimeError, HomeAssistantError):

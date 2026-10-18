@@ -1,6 +1,5 @@
 """
 MySports API Wrapper for Home Assistant Integration
-Version: 6.2 - Auto-reauth with fallback to exception
 """
 
 from datetime import datetime, timedelta
@@ -8,15 +7,19 @@ from typing import Dict, List, Optional, Any
 import requests
 import base64
 import time
-
-
 import logging
 
 _LOGGER = logging.getLogger(__name__)
 
 
 class MySportsAuthError(Exception):
-    """Exception raised when authentication fails permanently."""
+    """Raised when authentication fails permanently (invalid credentials)."""
+
+    pass
+
+
+class MySportsConnectionError(Exception):
+    """Raised when network/connection problems occur."""
 
     pass
 
@@ -103,50 +106,57 @@ class MySportsAPI:
                 if attempt < self._request_retries - 1:
                     time.sleep(self._retry_delay * (attempt + 1))
                     continue
-                print(f"Request failed after {self._request_retries} attempts: {e}")
+                _LOGGER.error(
+                    "Request failed after %d attempts: %s", self._request_retries, e
+                )
                 return None
 
         return None
 
-    def login(self) -> bool:
+    def login(self) -> None:
         """
-        Perform login with Basic Auth
-
-        Returns:
-            bool: True if login successful
+        Perform login with Basic Auth.
+        Raises:
+            MySportsAuthError: when credentials are invalid (HTTP 401 or 403)
+            MySportsConnectionError: when network issues occur
         """
         # Check existing session
         if self.is_authenticated and self.session_expires_at:
             if datetime.now() < self.session_expires_at:
                 if self._check_session_valid():
-                    return True
+                    return
 
-        # Perform login
         login_url = f"{self.base_url}/login"
         payload = {"username": self.username, "password": self.password}
 
-        response = self._make_request("POST", login_url, json=payload)
+        try:
+            response = self._make_request("POST", login_url, json=payload)
+        except requests.RequestException as e:
+            raise MySportsConnectionError(f"Login request failed: {e}") from e
 
-        if not response or response.status_code != 200:
-            status = response.status_code if response else "No response"
-            print(f"Login failed: Status {status}")
-            if response:
-                print(f"Response: {response.text[:200]}")
-            self._last_error = f"Login failed: {status}"
-            self.is_authenticated = False
-            return False
+        if response is None:
+            raise MySportsConnectionError("No response received during login")
+
+        if response.status_code in (401, 403):
+            raise MySportsAuthError("Invalid credentials")
+        if response.status_code != 200:
+            raise MySportsConnectionError(
+                f"Login failed with status {response.status_code}"
+            )
 
         self.is_authenticated = True
         self.session_expires_at = datetime.now() + timedelta(days=7)
         self._last_error = None
-        return True
 
     def _check_session_valid(self) -> bool:
         """Check if current session is still valid"""
         if not self.is_authenticated:
             return False
 
-        response = self._make_request("GET", f"{self.base_url}/v1/me/info")
+        try:
+            response = self._make_request("GET", f"{self.base_url}/v1/me/info")
+        except requests.RequestException:
+            return False
 
         if not response:
             return False
@@ -157,23 +167,19 @@ class MySportsAPI:
 
         return response.status_code == 200
 
-    def _ensure_authenticated(self) -> bool:
+    def _ensure_authenticated(self) -> None:
         """
         Ensure we have a valid session.
-        Returns True if authenticated, False if permanent auth failure.
-
         Raises:
-            MySportsAuthError: If authentication fails permanently (wrong credentials)
+            MySportsAuthError: when credentials are invalid
+            MySportsConnectionError: when network issues occur
         """
         if self.is_authenticated and self.session_expires_at:
             if datetime.now() < self.session_expires_at and self._check_session_valid():
-                return True
+                return
 
-        # Try to login
-        if not self.login():
-            # Login failed - this means credentials are wrong
-            raise MySportsAuthError("Invalid credentials")
-        return True
+        # login() will raise appropriate exceptions
+        self.login()
 
     def get_user_info(self) -> Optional[Dict[str, Any]]:
         """
@@ -184,23 +190,34 @@ class MySportsAPI:
 
         Raises:
             MySportsAuthError: When authentication fails permanently
+            MySportsConnectionError: When network issues occur
         """
         self._ensure_authenticated()
 
-        response = self._make_request("GET", f"{self.base_url}/v1/me/info")
+        try:
+            response = self._make_request("GET", f"{self.base_url}/v1/me/info")
+        except requests.RequestException as e:
+            raise MySportsConnectionError(
+                f"Network error getting user info: {e}"
+            ) from e
 
-        if not response or response.status_code != 200:
-            if response and response.status_code == 401:
-                # Session expired after we thought it was valid
-                self.is_authenticated = False
-                self._ensure_authenticated()
-                # Retry after reauth
-                response = self._make_request("GET", f"{self.base_url}/v1/me/info")
-            if not response or response.status_code != 200:
-                print(
-                    f"Failed to get user info: {response.status_code if response else 'No response'}"
-                )
-                return None
+        if not response:
+            raise MySportsConnectionError("No response when getting user info")
+
+        if response.status_code == 401:
+            # Session expired, try re-authentication once
+            self.is_authenticated = False
+            self._ensure_authenticated()
+            response = self._make_request("GET", f"{self.base_url}/v1/me/info")
+            if not response:
+                raise MySportsConnectionError("No response after re-authentication")
+            if response.status_code == 401:
+                raise MySportsAuthError("Invalid credentials after re-authentication")
+
+        if response.status_code != 200:
+            raise MySportsConnectionError(
+                f"Failed to get user info: HTTP {response.status_code}"
+            )
 
         return response.json() if response else None
 
@@ -246,28 +263,54 @@ class MySportsAPI:
 
         Raises:
             MySportsAuthError: When authentication fails permanently (wrong credentials)
+            MySportsConnectionError: When network issues occur
         """
-        # Ensure we have a valid session
-        self._ensure_authenticated()
+        try:
+            self._ensure_authenticated()
+        except (MySportsAuthError, MySportsConnectionError):
+            # Let them bubble up to the caller
+            raise
 
         endpoint = (
             f"{self.base_url}/nox/v1/studios/{studio_id}/utilization/v2/active-checkin"
         )
-        response = self._make_request("GET", endpoint)
-
-        if not response:
-            return None
-
-        # Session expired - try one more time with fresh authentication
-        if response.status_code == 401:
-            self.is_authenticated = False
-            self._ensure_authenticated()  # This will raise MySportsAuthError if credentials wrong
+        try:
             response = self._make_request("GET", endpoint)
+        except requests.RequestException as e:
+            raise MySportsConnectionError(
+                f"Network error during utilization request: {e}"
+            ) from e
 
-        if not response or response.status_code != 200:
-            if response and response.status_code != 401:
-                print(f"Utilization query failed: {response.status_code}")
-            return None
+        if response is None:
+            # No response – treat as connection error
+            raise MySportsConnectionError("No response when fetching utilization")
+
+        if response.status_code == 401:
+            # Session expired, try re-authentication once
+            try:
+                self.login()
+            except MySportsAuthError:
+                raise MySportsAuthError("Re-authentication failed, credentials invalid")
+            except MySportsConnectionError as e:
+                raise MySportsConnectionError(
+                    f"Network error during re-authentication: {e}"
+                ) from e
+
+            try:
+                response = self._make_request("GET", endpoint)
+            except requests.RequestException as e:
+                raise MySportsConnectionError(f"Network error during retry: {e}") from e
+
+            if response is None:
+                raise MySportsConnectionError("No response when retrying utilization")
+            if response.status_code == 401:
+                raise MySportsAuthError("Invalid credentials after re-authentication")
+
+        if response.status_code != 200:
+            # Non-200 response – treat as connection error (unless it's auth, already handled)
+            raise MySportsConnectionError(
+                f"Utilization query failed: HTTP {response.status_code}"
+            )
 
         try:
             data = response.json()
@@ -278,10 +321,10 @@ class MySportsAPI:
             elif "count" in data:
                 return data["count"]
             else:
-                print(f"Unknown response format: {data.keys()}")
+                _LOGGER.warning("Unknown utilization response format: %s", data.keys())
                 return None
         except (KeyError, ValueError) as e:
-            print(f"Failed to parse utilization data: {e}")
+            _LOGGER.error("Failed to parse utilization data: %s", e)
             return None
 
     def get_primary_studio_utilization(self) -> Optional[int]:
@@ -293,11 +336,11 @@ class MySportsAPI:
         """
         studios = self.get_studios()
         if not studios:
-            print("No studios found")
+            _LOGGER.warning("No studios found")
             return None
 
         primary = next((s for s in studios if s.get("primary")), studios[0])
-        print(f"Using studio: {primary['name']} (ID: {primary['id']})")
+        _LOGGER.debug("Using studio: %s (ID: %s)", primary["name"], primary["id"])
         return self.get_utilization(primary["id"])
 
     def get_all_studios_utilization(self) -> Dict[str, Any]:
@@ -338,39 +381,61 @@ class MySportsAPI:
 
         Returns:
             List of course objects as returned by the API
+
+        Raises:
+            MySportsAuthError: When authentication fails permanently
+            MySportsConnectionError: When network issues occur
         """
         self._ensure_authenticated()
 
-        # Format dates as YYYY-MM-DD
         start_str = start_date.strftime("%Y-%m-%d")
         end_str = end_date.strftime("%Y-%m-%d")
 
-        # Build URL with query parameters
         url = f"{self.base_url}/nox/v2/bookableitems/courses/with-canceled"
         params = {
             "startDate": start_str,
             "endDate": end_str,
-            "employeeIds": "",  # Keep empty as not needed
+            "employeeIds": "",
             "organizationUnitIds": ",".join(str(uid) for uid in organization_unit_ids),
         }
 
-        response = self._make_request("GET", url, params=params)
+        try:
+            response = self._make_request("GET", url, params=params)
+        except requests.RequestException as e:
+            raise MySportsConnectionError(
+                f"Network error while fetching courses: {e}"
+            ) from e
 
-        if not response:
-            _LOGGER.error("No response when fetching courses")
-            return []
+        if response is None:
+            raise MySportsConnectionError("No response when fetching courses")
 
         if response.status_code == 401:
-            # Session expired, re-authenticate and retry once
-            self.is_authenticated = False
-            self._ensure_authenticated()
-            response = self._make_request("GET", url, params=params)
-            if not response:
-                return []
+            # Session expired, try re-authentication once
+            try:
+                self.login()
+            except MySportsAuthError:
+                raise MySportsAuthError("Re-authentication failed for courses")
+            except MySportsConnectionError as e:
+                raise MySportsConnectionError(
+                    f"Network error during re-authentication for courses: {e}"
+                ) from e
+
+            try:
+                response = self._make_request("GET", url, params=params)
+            except requests.RequestException as e:
+                raise MySportsConnectionError(
+                    f"Network error while retrying courses: {e}"
+                ) from e
+
+            if response is None:
+                raise MySportsConnectionError("No response when retrying courses")
+            if response.status_code == 401:
+                raise MySportsAuthError("Invalid credentials for courses")
 
         if response.status_code != 200:
-            _LOGGER.error("Failed to fetch courses: HTTP %s", response.status_code)
-            return []
+            raise MySportsConnectionError(
+                f"Failed to fetch courses: HTTP {response.status_code}"
+            )
 
         try:
             data = response.json()

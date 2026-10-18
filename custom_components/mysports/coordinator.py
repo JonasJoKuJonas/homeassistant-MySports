@@ -8,7 +8,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.exceptions import ConfigEntryAuthFailed
 
-from .mysports_api import MySportsAPI, MySportsAuthError
+from .mysports_api import MySportsAPI, MySportsAuthError, MySportsConnectionError
 from .const import (
     DEFAULT_SCAN_INTERVAL,
     CONF_SCAN_INTERVAL,
@@ -101,6 +101,27 @@ class MySportsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             except MySportsAuthError as e:
                 _LOGGER.error("Permanent authentication error: %s", e)
                 raise
+            except MySportsConnectionError as e:
+                _LOGGER.warning("Connection error for studio %s: %s", studio_name, e)
+                # Mark as unavailable but keep old data? We set available=False and keep last value?
+                # The sensor will show last known value (if any) because we don't update it.
+                # We keep existing data if present, else mark as unavailable.
+                existing = result["studios"].get(studio_id)
+                if existing:
+                    # Keep old values, but mark available False
+                    existing["available"] = False
+                    existing["active_checkins"] = None
+                    # Keep other fields
+                else:
+                    result["studios"][studio_id] = {
+                        "id": studio_id,
+                        "name": studio_name,
+                        "primary": studio.get("primary", False),
+                        "logo_url": logo_url,
+                        "active_checkins": None,
+                        "available": False,
+                        "error": str(e),
+                    }
             except Exception as e:
                 _LOGGER.error("Error fetching utilization for %s: %s", studio_name, e)
                 result["studios"][studio_id] = {
@@ -125,6 +146,10 @@ class MySportsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.warning("Authentication failed, starting reauthentication: %s", err)
             self.config_entry.async_start_reauth(self.hass)
             raise ConfigEntryAuthFailed(str(err)) from err
+        except MySportsConnectionError as err:
+            # Network error – we raise UpdateFailed to keep last data, no reauth
+            _LOGGER.warning("Connection error during update: %s", err)
+            raise UpdateFailed(f"Connection error: {err}") from err
         except Exception as err:
             raise UpdateFailed(f"Error fetching data: {err}") from err
 
@@ -193,6 +218,9 @@ class MySportsCoursesCoordinator(DataUpdateCoordinator[List[dict]]):
             _LOGGER.warning("Auth error during courses update: %s", e)
             self.config_entry.async_start_reauth(self.hass)
             raise ConfigEntryAuthFailed(str(e)) from e
+        except MySportsConnectionError as e:
+            _LOGGER.warning("Network error during courses update: %s", e)
+            raise UpdateFailed(f"Network error: {e}") from e
         except Exception as e:
             _LOGGER.error("Error fetching courses: %s", e)
             raise UpdateFailed(f"Error fetching courses: {e}") from e

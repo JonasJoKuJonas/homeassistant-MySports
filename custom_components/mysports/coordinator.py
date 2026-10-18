@@ -45,7 +45,11 @@ class MySportsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_setup(self) -> None:
         """Load studios once before first refresh."""
-        await self.hass.async_add_executor_job(self._load_studios)
+        try:
+            await self.hass.async_add_executor_job(self._load_studios)
+        except MySportsAuthError as err:
+            _LOGGER.warning("Authentication failed during setup: %s", err)
+            raise ConfigEntryAuthFailed(str(err)) from err
         if self.studios:
             data = dict(self.config_entry.data)
             data["studios"] = self.studios

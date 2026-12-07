@@ -219,14 +219,11 @@ class MySportsCoursesCoordinator(DataUpdateCoordinator[List[dict]]):
             )
             return courses
         except MySportsAuthError as e:
-            _LOGGER.warning("Auth error during courses update: %s", e)
             self.config_entry.async_start_reauth(self.hass)
             raise ConfigEntryAuthFailed(str(e)) from e
         except MySportsConnectionError as e:
-            _LOGGER.warning("Network error during courses update: %s", e)
             raise UpdateFailed(f"Network error: {e}") from e
         except Exception as e:
-            _LOGGER.error("Error fetching courses: %s", e)
             raise UpdateFailed(f"Error fetching courses: {e}") from e
 
     def get_all_courses(self) -> List[dict]:

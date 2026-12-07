@@ -26,7 +26,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     courses_coordinator = MySportsCoursesCoordinator(
         hass, entry, coordinator.api, coordinator.get_all_studios()
     )
-    await courses_coordinator.async_config_entry_first_refresh()
+    # A courses update failure should only make the calendar entities unavailable.
+    await courses_coordinator.async_refresh()
 
     entry.runtime_data.courses_coordinator = courses_coordinator
 
